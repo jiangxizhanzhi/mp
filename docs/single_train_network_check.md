@@ -2,6 +2,8 @@
 
 `single_train_network_check.py` 是独立脚本，不修改 BC、MP、CPCloud 代码。默认使用内置的 36 个“2026届研究生”账号，`--count` 可设为 1 到 36，默认 36。预检不会创建训练；加 `--execute` 后通过 BC 正常认证入口启动，每个账号只发一次创建请求。未结束的请求会持续观察数据库关联记录，不会自动重试创建或关闭房间。
 
+使用 `--check-existing` 可独立复查已有训练实例的管理网络，仅读取数据库并发送 ICMP，不调用 HTTP API、不登录、不创建、重启或关闭实例。该模式与 `--execute` 互斥，不需要密码、JWT、平台网关或 OpenSSL。
+
 GitHub 仓库中的脚本位于 `scripts/single_train_network_check.py`，测试位于同目录的 `test_single_train_network_check.py`，本文位于 `docs/single_train_network_check.md`。现场只需下载脚本一个文件，运行参数保持不变。
 
 ## 依赖与准备
@@ -18,6 +20,8 @@ command -v python3 mysql ping openssl
 ```
 
 第二条命令应打印四个可执行文件路径。预检的密码模式只需 Python 和 mysql；实际启动及网络验收需要 ping，原始密码模式还需要 openssl。使用 `--sessions` 或 `--login-password-format client` 时不调用 openssl。`OPENSSL_BIN` 可覆盖 openssl 路径，例如 `export OPENSSL_BIN=/usr/bin/openssl`。脚本直接访问平台网关，不使用终端中的 HTTP 代理配置，不需要服务器连接互联网。
+
+`--check-existing` 只需 Python、mysql 和 ping；沿用同一台现场服务器上的免密只读数据库查询与网络探测能力。
 
 ### 账号与认证
 
@@ -48,6 +52,18 @@ command -v python3 mysql ping openssl
 ```bash
 python3 single_train_network_check.py --template-name '实验模板名称'
 ```
+
+单独复查 `result.md` 中这批前 30 个内置账号的当前已有实例（直接开始网络探测，不加 `--execute`）：
+
+```bash
+python3 single_train_network_check.py \
+  --template-name '1-12多云环境漏洞利用与权限提升实验' \
+  --count 30 --check-existing > network-recheck.json
+```
+
+该模式从当前数据库重新关联账号的现有房间、运行场景、VM 和管理地址，不读取 `result.md` 中的旧 IP。若某个账号的房间或场景已被替换，复查的是该账号当前房间；缺失、重复、已删除或未就绪的记录单独标记并跳过，其他就绪账号继续检查，不会补建房间。探测前再次核对房间及场景是否变化，变化时跳过网络探测。使用相同的重复 IP、地址来源和 180 秒网络就绪窗口规则。
+
+`--accounts` 可指定账号 ID 清单并按文件顺序取前 `--count` 个，不需要任何账号认证信息；该模式不要求账号最近登录、启用或审核状态，仍排除 `admin`。`--sessions`、`--password` 不适用于此模式。JSON 中 `mode=CHECK_EXISTING`、`submission=NOT_REQUESTED`；`startup` 及 `summary.startup_*` 表示采集时的当前场景状态，并非本次发起过启动。无房间、未就绪等跳过项计入 `scene_network_not_completed`；全部账号都完成并通过网络检查才返回 `SUCCESS`。
 
 执行全部 36 个账号的批量验收（使用内置密码和正常客户端编码参数）：
 
@@ -133,3 +149,5 @@ python3 -S -m unittest -v test_single_train_network_check.py
 ```
 
 关联回归测试使用标准库 SQLite 实际执行脚本的查询（仅转换参数占位符），刻意区分综合场景、底层拓扑、综合场景实例、运行场景以及节点/端口记录 ID 和拓扑 ID，覆盖缺失/已删除映射、状态查询、跨场景隔离、本地 Neutron 地址、端口映射地址及厂商首端口地址。这些离线测试不能替代现场 MariaDB、真实启动与网络验收。
+
+已有实例模式的测试覆盖 30 个账号/90 个节点、不调用登录或创建接口、账号 ID 清单无需认证信息、房间缺失/重复、场景已删除/未就绪/探测前被替换，以及命令行互斥和无网关/密码配置运行；同时保留原批量创建和预检模式的回归测试。

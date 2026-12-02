@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""单兵训练批量启动及管理网络验收（BC/MP；仅授权测试账号）。"""
+"""单兵训练批量启动或已有实例管理网络验收（BC/MP；仅授权测试账号）。"""
 import argparse
 import concurrent.futures as cf
 from http.client import HTTPException
@@ -170,6 +170,11 @@ class Platform:
               AND NOT EXISTS (SELECT 1 FROM bc.cr_single_room r
                               WHERE r.business_template_id=%s AND r.user_id=u.id)
             ORDER BY u.last_login DESC, u.id ASC''', (*ids, template_id))
+
+    def accounts_by_ids(self, ids):
+        # 已有实例复查不套用“没有同模板房间”的新建条件，也不要求登录状态。
+        return self.query(f'''SELECT id,username FROM mp.mp_auth_user
+            WHERE id IN ({placeholders(ids)}) AND LOWER(username) <> 'admin' ''', tuple(ids))
 
     def api(self, token, method, path, success_code, *, params=None, json_data=None):
         # 不重发 POST；禁止重定向，避免将认证信息传给其他地址。
@@ -485,6 +490,78 @@ def execute(platform, sessions, args, vendor_networks, login_mode=False):
         return summarize(report)
 
 
+def check_existing(platform, args, vendor_networks):
+    template = platform.template(args.template_name)
+    tid = template['resource_id']
+    expected = platform.expected_vms(template['topo_id'])
+    if expected <= 0:
+        raise CheckError('模板底层拓扑中没有虚拟机类型节点（virtual_type=4），无法执行本次验收')
+    if args.preset_accounts:
+        accounts = platform.preset_accounts(args.count)
+    else:
+        ids = list(read_auth_values(args.accounts, shared_password_mode=True))[:args.count]
+        accounts = platform.accounts_by_ids(ids)
+        by_id = {row['id']: row for row in accounts}
+        if len(ids) != args.count or len(accounts) != len(ids) or set(by_id) != set(ids):
+            raise CheckError('已有实例复查账号匹配不完整或不唯一，请核对 --accounts 和 --count（排除 admin）')
+        accounts = [by_id[uid] for uid in ids]
+    external_id, local_network = platform.external_network()
+    records = {row['id']: {'index': index + 1, 'account_id': row['id'], 'username': row['username'],
+               'startup': 'UNKNOWN', 'submission': 'NOT_REQUESTED',
+               'network_check': 'SKIPPED_SCENE_NOT_READY', 'nodes': []}
+               for index, row in enumerate(accounts)}
+    report = {'mode': 'CHECK_EXISTING', 'template_name': args.template_name, 'template_id': tid,
+              'requested': args.count, 'expected_vms_per_scene': expected,
+              'external_network': str(local_network), 'instances': list(records.values())}
+    try:
+        by_user = {}
+        for row in platform.scenes(tid, list(records)):
+            by_user.setdefault(row['user_id'], []).append(row)
+        for uid, record in records.items():
+            matches = by_user.get(uid, [])
+            if not matches:
+                record['reason'] = 'EXISTING_ROOM_MISSING'
+                continue
+            if len(matches) != 1:
+                record.update(startup='FAILED', reason='DUPLICATE_ROOM')
+                continue
+            row = matches[0]
+            record.update({key: value for key, value in row.items() if key != 'user_id'})
+            if row['deleted']:
+                record.update(startup='FAILED', reason='SCENE_DELETED')
+            elif not row['scene_id'] or row['event'] is None or row['event_status'] is None:
+                record['reason'] = 'EXISTING_SCENE_UNRESOLVED'
+            else:
+                state = scene_state(row['event'], row['event_status'])
+                record['startup'] = 'UNKNOWN' if state == 'STARTING' else state
+                if state != 'SUCCESS':
+                    record['reason'] = 'SCENE_NOT_READY'
+        scene_counts = {}
+        for record in records.values():
+            if record['startup'] == 'SUCCESS':
+                sid = record['scene_id']
+                scene_counts[sid] = scene_counts.get(sid, 0) + 1
+        for record in records.values():
+            if record['startup'] == 'SUCCESS' and scene_counts[record['scene_id']] > 1:
+                record.update(startup='FAILED', reason='SCENE_ID_INCONSISTENT')
+        ready = {uid: record for uid, record in records.items() if record['startup'] == 'SUCCESS'}
+        print(f'已有实例复查: {len(records)} 个账号, 当前就绪 {len(ready)}, '
+              f'跳过 {len(records) - len(ready)}；不登录、不创建或重启实例', file=sys.stderr)
+        if not ready:
+            report['result'] = 'NETWORK_FAILED'
+            return summarize(report)
+        for record in ready.values():
+            record['network_check'] = 'NOT_COMPLETED'
+        return check_networks(platform, args, vendor_networks, tid, expected, external_id,
+                              local_network, list(ready), ready, report)
+    except Exception as exc:
+        report.update(result='EXECUTION_ERROR', error_type=type(exc).__name__)
+        if isinstance(exc, CheckError):
+            report['error_detail'] = str(exc)
+        print(f'已有实例网络验收中断: {type(exc).__name__}；保留已有记录', file=sys.stderr)
+        return summarize(report)
+
+
 def run_batch(platform, sessions, args, vendor_networks, tid, expected, external_id,
               local_network, selected, records, report):
     begin = time.monotonic()
@@ -548,6 +625,12 @@ def run_batch(platform, sessions, args, vendor_networks, tid, expected, external
             record['network_check'] = 'SKIPPED_STARTUP_GATE'
         report['result'] = 'STARTUP_FAILED'
         return summarize(report)
+    return check_networks(platform, args, vendor_networks, tid, expected, external_id,
+                          local_network, selected, records, report)
+
+
+def check_networks(platform, args, vendor_networks, tid, expected, external_id,
+                   local_network, selected, records, report):
     scene_ids = [r['scene_id'] for r in records.values()]
     if not all(scene_ids) or len(set(scene_ids)) != len(scene_ids):
         report['result'] = 'SCENE_ID_INCONSISTENT'
@@ -628,7 +711,8 @@ def run_batch(platform, sessions, args, vendor_networks, tid, expected, external
         unique_nodes = len({n['node_id'] for n in nodes})
         record['network_check'] = ('SUCCESS' if len(nodes) == expected == unique_nodes and all(n['success'] for n in nodes)
                                    else 'FAILED')
-    report['result'] = 'SUCCESS' if all(r['network_check'] == 'SUCCESS' for r in records.values()) else 'NETWORK_FAILED'
+    report['result'] = ('SUCCESS' if all(r.get('network_check') == 'SUCCESS' for r in report['instances'])
+                        else 'NETWORK_FAILED')
     return summarize(report)
 
 
@@ -676,11 +760,16 @@ def parse_args(argv=None):
     p.add_argument('--ping-timeout', type=positive, default=2)
     p.add_argument('--network-timeout', type=positive, default=180, help='全部拓扑启动成功后的网络就绪等待窗口（秒）')
     p.add_argument('--network-poll-interval', type=positive, default=5, help='未应答地址的 ICMP 复查间隔（秒）')
-    p.add_argument('--execute', action='store_true', help='实际启动训练；默认仅预检')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--execute', action='store_true', help='实际启动训练；默认仅预检')
+    mode.add_argument('--check-existing', action='store_true',
+                      help='只读查询选中账号的已有训练实例并探测网络；不登录、不创建或重启')
     args = p.parse_args(argv)
     if args.accounts is None and args.sessions is None:
         args.accounts = os.environ.get('TRAIN_ACCOUNTS_FILE') or None
     args.preset_accounts = args.accounts is None and args.sessions is None
+    if args.check_existing and (args.sessions is not None or args.password is not None):
+        p.error('--check-existing 不使用 --sessions 或 --password；可用 --accounts 指定账号 ID')
     if args.sessions is not None and args.password is not None:
         p.error('--password 仅用于密码登录模式，不能与 --sessions 同时使用')
     if args.password == '':
@@ -692,20 +781,24 @@ def main(argv=None):
     args = parse_args(argv)
     platform = None
     try:
-        url = urlsplit(args.base_url)
-        if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.query or url.fragment:
-            raise CheckError('base-url 必须为正常平台 HTTP(S) 网关地址')
+        if not args.check_existing:
+            url = urlsplit(args.base_url)
+            if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.query or url.fragment:
+                raise CheckError('base-url 必须为正常平台 HTTP(S) 网关地址')
         vendor_networks = {1: ipaddress.ip_network('192.168.141.0/24'),
                            2: ipaddress.ip_network('192.168.140.0/24'),
                            3: ipaddress.ip_network('192.168.141.0/24')}
         for override in args.vendor_cidr:
             vendor, cidr = override.split('=', 1)
             vendor_networks[int(vendor)] = ipaddress.ip_network(cidr, strict=True)
-        if args.execute and not shutil.which('ping'):
+        if (args.execute or args.check_existing) and not shutil.which('ping'):
             raise CheckError('未找到 ping 命令')
         platform = Platform(args)
-        auth_values = load_auth_values(args, platform)
-        result = execute(platform, auth_values, args, vendor_networks, login_mode=args.sessions is None)
+        if args.check_existing:
+            result = check_existing(platform, args, vendor_networks)
+        else:
+            auth_values = load_auth_values(args, platform)
+            result = execute(platform, auth_values, args, vendor_networks, login_mode=args.sessions is None)
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         if result['result'] == 'EXECUTION_ERROR':
             return 2

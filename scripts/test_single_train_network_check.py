@@ -67,6 +67,7 @@ class PlatformQueryTests(unittest.TestCase):
         for schema in ('bc', 'mp', 'neutron'):
             self.db.execute(f"ATTACH DATABASE ':memory:' AS {schema}")
         self.db.executescript('''
+            CREATE TABLE mp.mp_auth_user (id TEXT, username TEXT);
             CREATE TABLE mp.mp_cscene_cscene (id TEXT, scene_config TEXT, deleted INTEGER);
             CREATE TABLE mp.mp_scene_scene_config (id TEXT, deleted INTEGER);
             CREATE TABLE mp.mp_sceneplugincloud_scene_config_element
@@ -89,6 +90,7 @@ class PlatformQueryTests(unittest.TestCase):
             CREATE TABLE neutron.ipallocations (port_id TEXT, network_id TEXT, ip_address TEXT);
 
             INSERT INTO mp.mp_cscene_cscene VALUES ('cscene-template', 'config', 0);
+            INSERT INTO mp.mp_auth_user VALUES ('u0', 'test-user'), ('admin-id', 'admin');
             INSERT INTO mp.mp_scene_scene_config VALUES ('config', 0);
             INSERT INTO mp.mp_sceneplugincloud_scene_config_element VALUES
                 ('config', 'local', 4), ('config', 'mapped', 4), ('config', 'vendor', 4),
@@ -134,6 +136,10 @@ class PlatformQueryTests(unittest.TestCase):
 
     def test_expected_vms_resolves_cscene_to_scene_config(self):
         self.assertEqual(self.platform.expected_vms('cscene-template'), 3)
+
+    def test_existing_account_lookup_does_not_exclude_accounts_with_rooms(self):
+        self.assertEqual(self.platform.accounts_by_ids(['u0', 'admin-id']),
+                         [{'id': 'u0', 'username': 'test-user'}])
 
     def test_missing_or_deleted_template_mapping_has_specific_error(self):
         statements = (
@@ -215,6 +221,27 @@ class PlatformQueryTests(unittest.TestCase):
         self.assertEqual(result['instances'][0]['scene_id'], 'running-scene')
         self.assertEqual(ping.call_count, 3)
 
+    def test_existing_check_reads_current_scene_and_port_addresses_without_api(self):
+        with tempfile.TemporaryDirectory() as directory:
+            accounts_file = Path(directory, 'accounts.json')
+            accounts_file.write_text('["u0"]')
+            args = check.parse_args(['--template-name', 'test', '--count', '1', '--check-existing',
+                                     '--accounts', str(accounts_file)])
+            with patch.object(self.platform, 'template', return_value={
+                    'resource_id': 'template', 'topo_id': 'cscene-template'}), \
+                    patch.object(self.platform, 'external_network',
+                                 return_value=('external', ipaddress.ip_network('192.0.2.0/24'))), \
+                    patch.object(self.platform, 'api', side_effect=AssertionError('不能调用 HTTP API')), \
+                    patch.object(check.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as ping, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                result = check.check_existing(self.platform, args,
+                                             {2: ipaddress.ip_network('198.51.100.0/24')})
+        self.assertEqual(result['result'], 'SUCCESS')
+        self.assertEqual(result['mode'], 'CHECK_EXISTING')
+        self.assertEqual(result['summary']['vm_success'], 3)
+        self.assertEqual({call.args[0][-1] for call in ping.call_args_list},
+                         {'192.0.2.10', '192.0.2.11', '198.51.100.10'})
+
 
 class FakePlatform:
     def __init__(self, count=36, fail=False, duplicate=False, missing=False):
@@ -269,6 +296,106 @@ class FakePlatform:
 
     def addresses(self, inventory, *args):
         return inventory
+
+    def close(self):
+        pass
+
+
+class ExistingCheckTests(unittest.TestCase):
+    def run_check(self, platform, count):
+        with patch.dict(os.environ, {}, clear=True):
+            args = check.parse_args(['--template-name', 'test', '--count', str(count), '--check-existing'])
+        with patch.object(platform, 'login', side_effect=AssertionError('不应登录')), \
+                patch.object(platform, 'verify', side_effect=AssertionError('不应校验会话')), \
+                patch.object(platform, 'start', side_effect=AssertionError('不应创建实例')), \
+                patch.object(platform, 'candidates', side_effect=AssertionError('不应筛选新建账号')), \
+                patch.object(check.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as ping, \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = check.check_existing(platform, args, {})
+        self.assertNotEqual(result['result'], 'EXECUTION_ERROR')
+        return result, ping.call_count
+
+    def test_existing_30_accounts_probe_90_nodes_without_login_or_creation(self):
+        platform = FakePlatform(count=30)
+        result, calls = self.run_check(platform, 30)
+        self.assertEqual(result['result'], 'SUCCESS')
+        self.assertEqual(result['summary']['vm_success'], 90)
+        self.assertEqual(calls, 90)
+        self.assertEqual([r['username'] for r in result['instances']], list(check.PRESET_USERNAMES[:30]))
+        self.assertTrue(all(r['submission'] == 'NOT_REQUESTED' for r in result['instances']))
+        self.assertEqual(platform.started, [])
+
+    def test_missing_room_and_failed_scene_do_not_block_other_existing_scenes(self):
+        platform = FakePlatform(count=3, fail=True)
+        rows = platform.scenes('template', ['u0', 'u1', 'u2'])
+        with patch.object(platform, 'scenes', side_effect=lambda tid, ids: [
+                row for row in rows if row['user_id'] in ids and row['user_id'] != 'u1']):
+            result, calls = self.run_check(platform, 3)
+        self.assertEqual(result['result'], 'NETWORK_FAILED')
+        self.assertEqual(calls, 3)
+        by_user = {row['account_id']: row for row in result['instances']}
+        self.assertEqual(by_user['u0']['reason'], 'SCENE_NOT_READY')
+        self.assertEqual(by_user['u1']['reason'], 'EXISTING_ROOM_MISSING')
+        self.assertEqual(by_user['u2']['network_check'], 'SUCCESS')
+        self.assertEqual(result['summary']['scene_network_not_completed'], 2)
+
+    def test_all_rooms_missing_produces_report_without_probes(self):
+        platform = FakePlatform(count=2)
+        with patch.object(platform, 'scenes', return_value=[]):
+            result, calls = self.run_check(platform, 2)
+        self.assertEqual(result['result'], 'NETWORK_FAILED')
+        self.assertEqual(calls, 0)
+        self.assertTrue(all(row['reason'] == 'EXISTING_ROOM_MISSING' for row in result['instances']))
+
+    def test_duplicate_room_is_not_silently_selected(self):
+        platform = FakePlatform(count=1)
+        rows = platform.scenes('template', ['u0'])
+        with patch.object(platform, 'scenes', return_value=rows * 2):
+            result, calls = self.run_check(platform, 1)
+        self.assertEqual(calls, 0)
+        self.assertEqual(result['instances'][0]['reason'], 'DUPLICATE_ROOM')
+
+    def test_deleted_or_unresolved_scene_is_not_probed(self):
+        for changes, reason in (({'deleted': 1}, 'SCENE_DELETED'),
+                                ({'scene_id': None, 'event': None}, 'EXISTING_SCENE_UNRESOLVED'),
+                                ({'event': 1}, 'SCENE_NOT_READY')):
+            with self.subTest(changes=changes):
+                platform = FakePlatform(count=1)
+                row = dict(platform.scenes('template', ['u0'])[0], **changes)
+                with patch.object(platform, 'scenes', return_value=[row]):
+                    result, calls = self.run_check(platform, 1)
+                self.assertEqual(calls, 0)
+                self.assertEqual(result['instances'][0]['reason'], reason)
+
+    def test_scene_changed_before_probe_is_not_probed(self):
+        platform = FakePlatform(count=1)
+        rows = platform.scenes('template', ['u0'])
+        with patch.object(platform, 'scenes', side_effect=[rows, [dict(rows[0], scene_id='replacement')]]):
+            result, calls = self.run_check(platform, 1)
+        self.assertEqual(calls, 0)
+        self.assertEqual(result['instances'][0]['reason'], 'SCENE_NOT_READY_BEFORE_NETWORK')
+
+    def test_existing_mode_is_incompatible_with_creation_or_credentials(self):
+        for extra in (['--execute'], ['--password', 'dummy'], ['--sessions', 'sessions.json']):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as exc:
+                    check.parse_args(['--template-name', 'test', '--check-existing', *extra])
+                self.assertEqual(exc.exception.code, 2)
+
+    def test_main_existing_mode_needs_no_gateway_or_authentication_configuration(self):
+        platform = FakePlatform(count=1)
+        with patch.dict(os.environ, {'TRAIN_BASE_URL': 'invalid', 'TRAIN_TEST_PASSWORD': ''}, clear=True), \
+                patch.object(check, 'Platform', return_value=platform), \
+                patch.object(check, 'load_auth_values', side_effect=AssertionError('不应读取认证配置')), \
+                patch.object(check, 'encode_login_passwords', side_effect=AssertionError('不应编码密码')), \
+                patch.object(check.shutil, 'which', return_value='/test/ping'), \
+                patch.object(check.subprocess, 'run', return_value=SimpleNamespace(returncode=0)), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = check.main(['--template-name', 'test', '--count', '1', '--check-existing'])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())['mode'], 'CHECK_EXISTING')
+        self.assertEqual(platform.started, [])
 
 
 class CheckTests(unittest.TestCase):
