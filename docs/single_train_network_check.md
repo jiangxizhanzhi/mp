@@ -37,6 +37,8 @@ command -v python3 mysql ping openssl
 
 内置模式使用固定顺序；自定义账号模式保留按数据库 `mp_auth_user.last_login` 排序选择的行为。两种模式均按用户名排除 `admin`（不按角色表判断），并排除禁用、未审核、无登录记录及已有同模板房间的账号。密码模式下通过平台正常登录入口获取 JWT，校验登录用户及模板访问权限，全部通过后才开始启动。登录失败或出现验证码要求时停止本批，不重试、不绕过认证。实际登录可能更新账号最近登录时间；本批选定后不因更新重新排序。数据库 `password` 为 PBKDF2 摘要，不能直接作为原始密码使用，脚本不读取该字段或 `token_secret`。若已有正常认证会话，仍可使用 `--sessions 文件路径`（JSON 文件内容为账号 ID -> JWT 环境变量名的映射）；该参数与 `--accounts`、`--password` 互斥。
 
+请求头使用精确的 `Content-Type: application/json`，正文仍以 UTF-8 编码。MP 的 `CustomUsernamePasswordAuthenticationFilter` 精确比较完整 Content-Type；旧脚本附加 `charset=utf-8` 会使该实现进入表单解析分支，读取不到 JSON 中的账号密码，返回 `MP-110003`（账号密码不正确）。若使用修正版后仍返回该码，应核对该账号的实际密码、`--password` / `TRAIN_TEST_PASSWORD` 覆盖值及客户端编码参数；`MP-110004` 则表示平台要求验证码，须通过正常登录流程处理。离线 HTTP 回归测试按 MP 的请求头分支规则复现了旧版的 `MP-110003`，并验证修正版能读取账号密码；未据此认定现场密码已验证通过。
+
 ## 运行示例
 
 默认使用 `http://127.0.0.1` 作为平台网关（T4 现场历史记录存在 Nginx 监听 80 端口，具体 `/api/mp`、`/api/ojj` 路由仍需现场确认），账号为内置的“2026届研究生”36 人。可通过 `TRAIN_BASE_URL`、`TRAIN_ACCOUNTS_FILE` 覆盖默认值，或者使用 `--base-url`、`--accounts` 显式覆盖。

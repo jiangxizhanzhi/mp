@@ -643,6 +643,24 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(calls[3].method, 'POST')
         self.assertEqual(json.loads(calls[3].data), {'resource_id': template_id})
 
+    def test_login_matches_mp_exact_json_content_type(self):
+        def responder(request):
+            # MP CustomUsernamePasswordAuthenticationFilter 精确比较完整 Content-Type；
+            # 不匹配时走表单参数分支，JSON 正文里的账号和密码不会被读取。
+            if request.headers.get('Content-Type') == 'application/json':
+                data = json.loads(request.data)
+            else:
+                data = parse_qs(request.data.decode('utf-8'))
+            if data.get('username') == 'test-user' and data.get('password') == 'encoded-password':
+                return 200, {}, {'code': 'MP-000000', 'data': {'token': 'dummy-session'}}
+            return 200, {}, {'code': 'MP-110003'}
+
+        with local_api(responder) as (base_url, calls):
+            platform = http_platform(base_url)
+            self.assertEqual(platform.login({'username': 'test-user'}, 'encoded-password'), 'dummy-session')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].headers.get('Content-Type'), 'application/json')
+
     def test_http_redirects_do_not_forward_credentials_or_replay_posts(self):
         def responder(request):
             return int(request.path.rsplit('/', 1)[1]), {'Location': '/unexpected-target'}, {}

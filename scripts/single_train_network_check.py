@@ -183,7 +183,8 @@ class Platform:
             data = None
             if json_data is not None:
                 data = json.dumps(json_data, ensure_ascii=False).encode('utf-8')
-                headers['Content-Type'] = 'application/json; charset=utf-8'
+                # MP 登录过滤器精确匹配此值；JSON 正文仍按 UTF-8 编码。
+                headers['Content-Type'] = 'application/json'
             request = Request(url, data=data, headers=headers, method=method)
             with self.http.open(request, timeout=self.args.http_timeout) as response:
                 if not 200 <= response.status < 300:
