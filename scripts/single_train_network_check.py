@@ -268,16 +268,18 @@ class Platform:
                 FROM neutron.ports p JOIN neutron.ipallocations a ON a.port_id=p.id AND a.network_id=p.network_id
                 WHERE p.network_id=%s AND p.device_id IN ({placeholders(local_ids)})''',
                 (external_id, *local_ids))
-        mapped_rows = self.query(f'''SELECT e.scene AS scene_id,e.scene_element AS node_id,
+        # 基础端口的 scene_element 是节点表记录 id，需转换为插件使用的 node_id。
+        mapped_rows = self.query(f'''SELECT e.scene AS scene_id,n.node_id AS node_id,
             p.id AS port_id,a.ip_address FROM mp.mp_scene_scene_element_port e
+            JOIN mp.mp_scene_scene_element n ON n.scene=e.scene AND n.id=e.scene_element
             JOIN mp.mp_sceneplugincloud_scene_element_port c ON c.scene=e.scene AND c.scene_element_port=e.port_id
             JOIN neutron.ports p ON p.id=c.resource_id AND p.network_id=%s
             JOIN neutron.ipallocations a ON a.port_id=p.id AND a.network_id=p.network_id
             WHERE e.scene IN ({placeholders(scene_ids)})''', (external_id, *scene_ids)) if scene_ids else []
-        vendor_ports = self.query(f'''SELECT e.scene AS scene_id,e.scene_element AS node_id,
+        vendor_ports = self.query(f'''SELECT e.scene AS scene_id,n.node_id AS node_id,
             e.port_id AS port_id,e.ip,e.mac_addr,e.`order` AS port_order
             FROM mp.mp_scene_scene_element_port e
-            JOIN mp.mp_scene_scene_element n ON n.scene=e.scene AND n.node_id=e.scene_element
+            JOIN mp.mp_scene_scene_element n ON n.scene=e.scene AND n.id=e.scene_element
             WHERE n.vendor IN (1,2,3) AND e.scene IN ({placeholders(scene_ids)})
             ORDER BY e.scene,e.scene_element,e.`order`,e.port_id''', tuple(scene_ids)) if scene_ids else []
         for row in inventory:

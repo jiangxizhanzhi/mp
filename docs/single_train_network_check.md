@@ -85,7 +85,7 @@ python3 single_train_network_check.py --template-name '实验模板名称' --acc
 3. 逐个节点核对 MP 生命周期状态与实际管理网地址，向该批实例已知地址发送 ICMP；无地址、地址重复或不属于对应网段时不发送。首轮无 ICMP 应答不立即失败，按批次轮询已分配的同一地址，直到应答或 180 秒网络就绪窗口耗尽。所有节点至少完成首轮探测；已在执行的探测可能略超等待窗口。
 4. JSON 汇总每批场景、节点及探测结果。`mp_node_ready` 指 MP 状态正常，不代表虚拟机内的应用完成启动；`REACHABLE` 指 ICMP 已从当前服务器获得应答，不代表完整网络配置、SSH 或业务服务验证成功。`network_attempts` 为实际探测轮数，`network_elapsed_seconds` 为从网络验收开始至最后一次返回的累计时间，`network_timeout=true` 为就绪窗口内始终未应答。至少一个 ICMP 应答即为可达，不代表无丢包，且正常虚拟机可能禁用 ICMP。同批重复 IP 会直接失败，但目前不核验全量其他拓扑或物理网络上的 IP 冲突。`startup_seconds` 为从批量提交开始累计至观测到终态的时间，`create_consume_seconds` 为 MP 记录的实际创建耗时。监控出错后取消尚未发送的请求并保留部分报告（未知状态标 `UNKNOWN`），已经提交的请求不会自动重发或回收。
 
-节点和端口关联使用拓扑 ID：插件节点的 `scene_element` 匹配节点表的 `node_id`，插件端口的 `scene_element_port` 匹配端口表的 `port_id`，端口所属节点的 `scene_element` 也匹配节点表的 `node_id`。这些字段均不匹配节点表或端口表自身的 `id`，且关联同时限定 `scene`。JSON 报告的 `cscene_instance_id` 保留 BC 关联的综合场景实例 ID，`scene_id` 使用实际运行场景 ID。
+节点和端口的不同 `scene_element` 字段不能混用：云插件节点表的 `scene_element` 匹配基础节点表的 `node_id`；基础端口表的 `scene_element` 则匹配基础节点表自身的 `id`，查询端口时需要先关联基础节点表，再取 `node_id` 对应本批 VM。云插件端口表的 `scene_element_port` 匹配基础端口表的 `port_id`。各关联同时限定 `scene`。旧版将基础端口表的 `scene_element` 当成 `node_id`，会使厂商节点统一显示 `EXTERNAL_ADDRESS_MISSING`（没有发起网络探测），也会漏掉通过 MP 端口映射取得的本地地址。JSON 报告的 `cscene_instance_id` 保留 BC 关联的综合场景实例 ID，`scene_id` 使用实际运行场景 ID。
 
 ## 流程伪代码
 

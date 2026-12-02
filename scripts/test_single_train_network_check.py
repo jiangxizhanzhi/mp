@@ -109,10 +109,10 @@ class PlatformQueryTests(unittest.TestCase):
                 ('running-scene', 'switch', 1, 'network'),
                 ('other-scene', 'vendor', 4, 'other-vm');
             INSERT INTO mp.mp_scene_scene_element_port VALUES
-                ('row-port-mapped', 'running-scene', 'mapped', 'port-mapped', '', '', 0),
-                ('row-port-vendor-1', 'running-scene', 'vendor', 'port-vendor-1',
+                ('row-port-mapped', 'running-scene', 'row-mapped', 'port-mapped', '', '', 0),
+                ('row-port-vendor-1', 'running-scene', 'row-vendor', 'port-vendor-1',
                     '198.51.100.11', '02:00:00:00:00:11', 1),
-                ('row-port-vendor-0', 'running-scene', 'vendor', 'port-vendor-0',
+                ('row-port-vendor-0', 'running-scene', 'row-vendor', 'port-vendor-0',
                     '198.51.100.10', '02:00:00:00:00:10', 0);
             INSERT INTO mp.mp_sceneplugincloud_scene_element_port VALUES
                 ('running-scene', 'port-mapped', 'neutron-mapped'),
